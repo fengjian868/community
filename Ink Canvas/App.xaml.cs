@@ -500,26 +500,6 @@ namespace Ink_Canvas
 
             try
             {
-                // 覆盖安装/升级抢救：旧版扁平布局的 Configs\Saves 等仍在安装根目录而数据根
-                // 还没有用户配置时，先搬进数据根。否则本次启动读不到 Settings.json，会重新
-                // 弹出首次配置向导（OOBE）并把设置回默认，后续启动器迁移还会把旧配置降级为
-                // 冲突文件造成真实配置丢失。
-                bool rescuedLegacyData = DataLayoutMigrator.EnsureLegacyInstallRootDataRescued(
-                    InstallRootPath, RootPath);
-                if (rescuedLegacyData)
-                {
-                    LogHelper.WriteLogToFile(
-                        "已从安装根目录搬迁旧版配置数据到 data 目录（覆盖安装抢救）",
-                        LogHelper.LogType.Event);
-                }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"[App] legacy install-root data rescue failed: {ex.Message}");
-            }
-
-            try
-            {
                 DataLayoutMigrator.EnsureMigrated(RootPath);
             }
             catch (Exception ex)

@@ -513,32 +513,5 @@ namespace Ink_Canvas.Windows.SettingsViews.Helpers
             advanced.IsEnableAvoidFullScreenHelper = enabled;
             return true;
         }
-
-        /// <summary>
-        /// 旧版本配置文件没有 <c>startup.hasShownOobe</c> 键（含完全没有 startup 段的极旧配置）。
-        /// 覆盖安装/升级场景下视为「已完成首次配置」，不再重复弹出 OOBE 向导。
-        /// 全新安装的首次保存会显式写入 <c>hasShownOobe: false</c>，不会触发本迁移。
-        /// </summary>
-        /// <param name="config">原始配置 JSON 对象（会被就地修改）。</param>
-        /// <returns>是否发生了迁移修改。</returns>
-        public static bool MigrateLegacyOobeFlag(JObject config)
-        {
-            if (config == null) return false;
-
-            var startup = config["startup"] as JObject;
-            if (startup == null)
-            {
-                config["startup"] = new JObject(new JProperty("hasShownOobe", true));
-                return true;
-            }
-
-            if (startup["hasShownOobe"] == null)
-            {
-                startup["hasShownOobe"] = true;
-                return true;
-            }
-
-            return false;
-        }
     }
 }

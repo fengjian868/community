@@ -790,10 +790,6 @@ namespace Ink_Canvas
                 // 记录是否有清理或迁移操作
                 bool hasChanges = false;
                 MigrateLegacyStartupMode(userConfigObj, ref hasChanges);
-
-                // 旧配置缺 startup.hasShownOobe 键时视为已完成首次配置（覆盖安装/升级不再重复弹 OOBE）。
-                if (SettingsManager.MigrateLegacyOobeFlag(userConfigObj)) hasChanges = true;
-
                 MigrateLegacyAvoidFullScreenPolicy(userConfigObj, ref hasChanges);
 
                 // 递归比较并删除用户配置中多余的键

@@ -85,35 +85,6 @@ namespace Ink_Canvas.Helpers
         private long _dispatcherProbeStartedAt;
         private double _dispatcherProbeDelayMs;
 
-        // ---- Inkeys 实时笔锋（L0/L1 同构）----
-        // 与 Inkeys Draw3 一致：已离开收锋窗口的点作为「稳定段」走追加式视觉；
-        // 仍在 55ms 收锋窗口内的尾部每帧用弧长收锋半径重建到独立 _tailVisual，
-        // 停笔时尾部随年龄回弹为圆头，抬笔后由估算器终态收锋一次性写入模型。
-        private readonly List<double> _pointTimesSec = new List<double>();
-        private readonly List<float> _lastTailRadii = new List<float>();
-        private int _lastTailFirstIndex = -1;
-        private int _lastTailPointCount = -1;
-        private DrawingVisual _tailVisual;
-        private InkeysStrokeWidthEstimator _liveTaperEstimator;
-
-        /// <summary>
-        /// 实时笔锋估算器（由实时笔宽路径在落笔时注入）。为 null 或模式为
-        /// <see cref="InkStrokeWidthMode.Fixed"/> 时湿墨与旧版行为完全一致。
-        /// </summary>
-        internal InkeysStrokeWidthEstimator LiveTaperEstimator
-        {
-            get => _liveTaperEstimator;
-            set
-            {
-                if (ReferenceEquals(_liveTaperEstimator, value)) return;
-                _liveTaperEstimator = value;
-                ClearLiveTailVisual();
-            }
-        }
-
-        internal static double CurrentStopwatchSeconds =>
-            Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
-
         internal event Action<StrokeVisual> Redrawn;
 
         /// <summary>
@@ -167,7 +138,6 @@ namespace Ink_Canvas.Helpers
                 {
                     InkLiveRender.ClearStroke(this);
                     _visualCanvas.Clear();
-                    ClearLiveTailVisual();
                     _predictionVisual = null;
                     _predictionPoints.Clear();
                     _predictionDirty = false;
@@ -230,14 +200,11 @@ namespace Ink_Canvas.Helpers
                 Stroke = new Stroke(collection) { DrawingAttributes = _drawingAttributes };
                 if (IsLaserStroke && !Stroke.ContainsPropertyData(InkFadeManager.LaserRenderModeGuid))
                     Stroke.AddPropertyData(InkFadeManager.LaserRenderModeGuid, true);
-                _pointTimesSec.Clear();
             }
             else
             {
                 Stroke.StylusPoints.Add(point);
             }
-            // 每个湿墨点记录本地墙钟秒，供实时笔锋收锋窗口使用（与模型点集一一对应）。
-            _pointTimesSec.Add(CurrentStopwatchSeconds);
         }
 
         /// <summary>
@@ -405,7 +372,6 @@ namespace Ink_Canvas.Helpers
                 {
                     InkLiveRender.ClearStroke(this);
                     _visualCanvas.Clear();
-                    ClearLiveTailVisual();
                     _predictionVisual = null;
                     _suppressedVisualCleared = true;
                 }
@@ -427,7 +393,6 @@ namespace Ink_Canvas.Helpers
                 {
                     InkLiveRender.ClearStroke(this);
                     _visualCanvas.Clear();
-                    ClearLiveTailVisual();
                     _predictionVisual = null;
                     _predictionPoints.Clear();
                     _predictionDirty = false;
@@ -445,19 +410,9 @@ namespace Ink_Canvas.Helpers
                 return;
             }
 
-            // Inkeys 实时笔锋：55ms 收锋窗口内的点每帧重建到尾部视觉；窗口之外的点
-            // 按追加式稳定段绘制。估算器缺失/固定笔宽/点集被外部改写时退化为旧行为。
-            int taperTailStart = ResolveLiveTaperTailStart(currentPointCount);
-            int settledEnd = taperTailStart < currentPointCount
-                ? Math.Max(_lastRenderedPointCount, Math.Min(taperTailStart, currentPointCount))
-                : currentPointCount;
-
             if (currentPointCount == _lastRenderedPointCount)
             {
-                // 无新点：停笔回弹仍需逐帧刷新尾部，半径收敛后自动停止自调度。
-                bool tailRedrawn = RenderLiveTail(taperTailStart, currentPointCount);
                 if (_predictionDirty) RenderPredictionVisual();
-                if (tailRedrawn) Redrawn?.Invoke(this);
                 return;
             }
 
@@ -467,26 +422,19 @@ namespace Ink_Canvas.Helpers
             var gen2CollectionCountStart = startedAt != 0L ? GC.CollectionCount(2) : -1;
             try
             {
-                bool settledAppended = false;
-                if (settledEnd > _lastRenderedPointCount)
+                // 与上一段的最后一个点连起来，避免相邻视觉之间出现断点。
+                var startIndex = _lastRenderedPointCount <= 0 ? 0 : _lastRenderedPointCount - 1;
+                if (!TryRenderToInkThread(startIndex, currentPointCount, false))
                 {
-                    // 与上一段的最后一个点连起来，避免相邻视觉之间出现断点。
-                    var startIndex = _lastRenderedPointCount <= 0 ? 0 : _lastRenderedPointCount - 1;
-                    if (!TryRenderToInkThread(startIndex, settledEnd, false))
-                    {
-                        var visual = CreateDrawingVisual();
-                        DrawSegment(visual, startIndex, settledEnd);
-                        _visualCanvas.AddVisual(visual);
-                    }
-
-                    _lastRenderedPointCount = settledEnd;
-                    _lastCommittedPointCount = settledEnd;
-                    settledAppended = true;
+                    var visual = CreateDrawingVisual();
+                    DrawSegment(visual, startIndex, currentPointCount);
+                    _visualCanvas.AddVisual(visual);
                 }
 
-                bool tailRedrawn = RenderLiveTail(taperTailStart, currentPointCount);
+                _lastRenderedPointCount = currentPointCount;
+                _lastCommittedPointCount = currentPointCount;
                 if (_predictionDirty) RenderPredictionVisual();
-                if (settledAppended || tailRedrawn) Redrawn?.Invoke(this);
+                Redrawn?.Invoke(this);
             }
             catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
             finally
@@ -505,188 +453,12 @@ namespace Ink_Canvas.Helpers
             }
         }
 
-        /// <summary>
-        /// 计算实时笔锋收锋窗口的起点索引（窗口内第一个点，即 Inkeys 的 firstTipIndex）。
-        /// 窗口判定与 <see cref="InkeysStrokeWidthEstimator.ApplyArcLengthTipTaper"/> 完全同口径：
-        /// 用最后一个点的时间减去收锋窗口时长扫描，保证桥接点不会被收锋缩放。
-        /// 估算器缺失 / 固定笔宽 / 点集与本地时间戳失同步时返回 currentPointCount（无尾部）。
-        /// </summary>
-        private int ResolveLiveTaperTailStart(int currentPointCount)
-        {
-            var estimator = _liveTaperEstimator;
-            if (estimator == null
-                || estimator.Mode == InkStrokeWidthMode.Fixed
-                || Stroke == null
-                || Stroke.DrawingAttributes == null
-                || Stroke.DrawingAttributes.IgnorePressure
-                || currentPointCount < 2
-                || _pointTimesSec.Count != currentPointCount)
-                return currentPointCount;
-
-            double tipStartTime = _pointTimesSec[currentPointCount - 1]
-                - InkeysStrokeWidthEstimator.TerminalTipTaperDurationSeconds;
-            int tailStart = currentPointCount - 1;
-            while (tailStart > 0 && _pointTimesSec[tailStart - 1] >= tipStartTime) tailStart--;
-            // 已进入稳定段的点不能回到尾部：窗口起点单调推进。
-            return Math.Max(tailStart, Math.Max(0, _lastRenderedPointCount));
-        }
-
-        /// <summary>
-        /// 重建实时笔锋尾部视觉（Inkeys L0 同构）：对收锋窗口内的点按弧长收锋半径重绘，
-        /// 含一个未收锋的桥接点与稳定段衔接。停笔回弹期间逐帧刷新，半径收敛后自动停止。
-        /// 返回 true 表示本轮实际重绘了视觉。
-        /// </summary>
-        private bool RenderLiveTail(int tailStart, int currentPointCount)
-        {
-            if (Stroke == null || _visualCanvas == null || IsLaserStroke
-                || _suppressVisualRendering || _suppressedVisualCleared)
-            {
-                ClearLiveTailVisual();
-                return false;
-            }
-
-            var estimator = _liveTaperEstimator;
-            var drawingAttributes = Stroke.DrawingAttributes;
-            if (estimator == null
-                || estimator.Mode == InkStrokeWidthMode.Fixed
-                || drawingAttributes == null
-                || drawingAttributes.IgnorePressure
-                || currentPointCount < 2
-                || _pointTimesSec.Count != currentPointCount)
-            {
-                ClearLiveTailVisual();
-                return false;
-            }
-
-            int firstTailIndex = Math.Max(0, tailStart - 1); // 桥接点不收锋，避免与稳定段断开。
-            int tailCount = currentPointCount - firstTailIndex;
-            if (tailCount < 2)
-            {
-                ClearLiveTailVisual();
-                return false;
-            }
-
-            var pts = Stroke.StylusPoints;
-            double baseWidth = Math.Max(0.35, drawingAttributes.Width);
-
-            var xs = new double[tailCount];
-            var ys = new double[tailCount];
-            var times = new double[tailCount];
-            var unscaledRadii = new float[tailCount];
-            for (int i = 0; i < tailCount; i++)
-            {
-                int sourceIndex = firstTailIndex + i;
-                xs[i] = pts[sourceIndex].X;
-                ys[i] = pts[sourceIndex].Y;
-                times[i] = _pointTimesSec[sourceIndex];
-                unscaledRadii[i] = (float)(baseWidth * 0.5
-                    * PressureToVisualScale(pts[sourceIndex].PressureFactor, ignorePressure: false));
-            }
-
-            // 与估算器终态收锋同一套年龄语义：书写中 age≈0（完整收锋段），停笔随年龄回弹。
-            double age = Math.Max(0.0, CurrentStopwatchSeconds - _pointTimesSec[currentPointCount - 1]);
-            var radii = (float[])unscaledRadii.Clone();
-            if (!estimator.TerminalTaperApplied)
-            {
-                // 抬笔终态收锋执行后模型 PressureFactor 已是最终形态，直接按模型半径绘制，
-                // 避免提交前最后一帧被二次收锋。
-                InkeysStrokeWidthEstimator.ApplyArcLengthTipTaper(
-                    radii, xs, ys, times, estimator.Mode, age);
-            }
-
-            // 与 Inkeys AreL0VisualsClose 同口径：半径收敛（含完全回弹）就跳过重绘，不再制造脏区。
-            // 窗口推进但点数不变时点集已经不同，必须重绘，不能复用上一帧视觉。
-            bool unchanged = _lastTailRadii.Count == tailCount
-                && _lastTailFirstIndex == firstTailIndex
-                && _lastTailPointCount == currentPointCount;
-            if (unchanged)
-            {
-                for (int i = 0; i < tailCount; i++)
-                {
-                    if (Math.Abs(radii[i] - _lastTailRadii[i])
-                        > InkeysStrokeWidthEstimator.VisualStableRadiusEpsilonPx)
-                    {
-                        unchanged = false;
-                        break;
-                    }
-                }
-            }
-            if (unchanged) return false;
-
-            if (_tailVisual == null)
-            {
-                _tailVisual = CreateDrawingVisual();
-                _visualCanvas.AddVisual(_tailVisual);
-            }
-            else
-            {
-                var visuals = _visualCanvas.Visuals;
-                if (visuals.Count == 0 || !ReferenceEquals(visuals[visuals.Count - 1], _tailVisual))
-                {
-                    // 新稳定段视觉被追加到尾部视觉之后，重新置顶避免尾部被盖住。
-                    _visualCanvas.RemoveVisual(_tailVisual);
-                    _visualCanvas.AddVisual(_tailVisual);
-                }
-            }
-
-            using (var dc = _tailVisual.RenderOpen())
-            {
-                // 与 DrawSegments 同口径：相邻段共享点，粗细取两端视觉宽度的平均值。
-                double previousScale = unscaledRadii[0] * 2.0 / baseWidth;
-                for (int i = 1; i < tailCount; i++)
-                {
-                    double nextScale = radii[i] * 2.0 / baseWidth;
-                    double thickness = Math.Max(0.35, baseWidth * (previousScale + nextScale) / 2.0);
-                    dc.DrawLine(
-                        GetPen(drawingAttributes.Color, thickness),
-                        new Point(xs[i - 1], ys[i - 1]),
-                        new Point(xs[i], ys[i]));
-                    previousScale = nextScale;
-                }
-            }
-
-            _lastTailRadii.Clear();
-            _lastTailRadii.AddRange(radii);
-            _lastTailFirstIndex = firstTailIndex;
-            _lastTailPointCount = currentPointCount;
-
-            bool fullyRestored = true;
-            for (int i = 0; i < tailCount; i++)
-            {
-                if (Math.Abs(radii[i] - unscaledRadii[i])
-                    > InkeysStrokeWidthEstimator.VisualStableRadiusEpsilonPx)
-                {
-                    fullyRestored = false;
-                    break;
-                }
-            }
-            // 停笔回弹未收敛时自调度下一帧；收敛或画布被移除后自然停止。
-            if (!fullyRestored
-                && age < InkeysStrokeWidthEstimator.TerminalTipTaperDurationSeconds
-                && _visualCanvas.Parent != null)
-            {
-                RealtimeInkFrameScheduler.RequestRedraw(this);
-            }
-            return true;
-        }
-
-        private void ClearLiveTailVisual()
-        {
-            _lastTailRadii.Clear();
-            _lastTailFirstIndex = -1;
-            _lastTailPointCount = -1;
-            if (_tailVisual == null) return;
-            _visualCanvas?.RemoveVisual(_tailVisual);
-            _tailVisual = null;
-        }
-
         /// <summary>整笔重建：清空全部视觉，把当前点集一次性画成一个 DrawingVisual。</summary>
         private void RebuildAll()
         {
             if (Stroke == null || _visualCanvas == null) return;
 
             _visualCanvas.Clear();
-            ClearLiveTailVisual();
             _predictionVisual = null;
             _lastRenderedPointCount = -1;
             _lastCommittedPointCount = 0;
