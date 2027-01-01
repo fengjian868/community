@@ -1,8 +1,9 @@
 // InkeysStrokeWidthEstimator.cs
 // Stroke width estimation (raw-input speed mapping with SmoothStep, exponential lag filter,
-// dual time/spatial radius transition clamping, terminal tip taper, capsule tangency projection,
-// and per-device width mode resolution) ported and adapted from Inkeys (https://github.com/Alan-CRL/Inkeys):
-//   - Inkeys/Drawing/Draw3/Draw3.StrokeGeometry.cpp
+// dual time/spatial radius transition clamping, arc-length terminal tip taper with rest
+// restore, capsule tangency projection, and per-device width mode resolution) ported and
+// adapted from Inkeys (https://github.com/Alan-CRL/Inkeys):
+//   - Inkeys/Drawing/Draw3/Draw3.StrokeGeometry.cpp (ApplyLiveTipTaper / StrokeWidthEstimator)
 //   - Inkeys/Drawing/Draw3/Draw3.InkPrediction.cpp
 // Copyright (c) 2023-2026 AlanCRL Studio. Licensed under GPL-3.0.
 
@@ -30,9 +31,9 @@ namespace Ink_Canvas.Helpers
     /// <summary>
     /// 统一笔锋估算器（移植自 Inkeys Draw3）：
     /// <list type="bullet">
-    /// <item><description><see cref="InkStrokeWidthMode.SimulatedPressure"/>：使用原始输入速度经 SmoothStep 映射到 0.8x~1.4x 基准笔宽，配合 60ms 指数低通与时间/空间双重限速，抬笔按 55ms 末段柔和收锋并做公切线投影。</description></item>
-    /// <item><description><see cref="InkStrokeWidthMode.HardwarePressure"/>：保留设备真实硬件压感（0.25 + 1.5 * clamp(p, 0, 1) 与 WPF/GPU 着色器完全一致），叠加轻量时间/空间限速抑制 ADC 抖动。</description></item>
-    /// <item><description><see cref="InkStrokeWidthMode.Fixed"/>：固定基准粗细（PressureFactor = 0.5）。</description></item>
+    /// <item><description><see cref="InkStrokeWidthMode.SimulatedPressure"/>：使用原始输入速度经 SmoothStep 映射到 0.8x~1.4x 基准笔宽，配合 60ms 指数低通与时间/空间双重限速；抬笔按弧长驱动收锋（快速抬笔保留细尾，抬笔前停笔则末段回弹为圆头）并做公切线投影。</description></item>
+    /// <item><description><see cref="InkStrokeWidthMode.HardwarePressure"/>：保留设备真实硬件压感（0.25 + 1.5 * clamp(p, 0, 1) 与 WPF/GPU 着色器完全一致），叠加轻量时间/空间限速抑制 ADC 抖动；抬笔收锋按 Inkeys 半强度（0.5）叠加。</description></item>
+    /// <item><description><see cref="InkStrokeWidthMode.Fixed"/>：固定基准粗细（PressureFactor = 0.5），无收锋。</description></item>
     /// </list>
     /// </summary>
     internal sealed class InkeysStrokeWidthEstimator
@@ -46,7 +47,12 @@ namespace Ink_Canvas.Helpers
         internal const float MaxRadiusChangePerPixel = 0.35f;
         internal const float CapsuleTangencySlope = 0.95f;
         internal const double TerminalTipTaperDurationSeconds = 0.055;
-        internal const float TerminalTipMinScale = 0.28f;
+        /// <summary>Inkeys ApplyLiveTipTaper 的最大收锋深度：tipScale = 1 - 0.7 * SmoothStep01(...)。</summary>
+        internal const float MaxTipTaperDepth = 0.7f;
+        /// <summary>Inkeys kHardwarePressureTaperStrength：硬件压感笔迹收锋按半强度叠加。</summary>
+        internal const float HardwareTaperStrength = 0.5f;
+        /// <summary>Inkeys kVisualStableRadiusEpsilonPx：半径变化小于该值视为视觉收敛，可跳过重绘。</summary>
+        internal const float VisualStableRadiusEpsilonPx = 0.02f;
 
         private float _baseDiameter = 3.0f;
         private float _minDiameter = 2.4f;
@@ -62,12 +68,19 @@ namespace Ink_Canvas.Helpers
         private double _lastRawTime;
         private Point _lastModeledPoint;
         private double _lastModeledTime;
+        private long _lastMovementStopwatchTicks;
 
         private readonly System.Collections.Generic.List<double> _pointTimes = new();
 
         public InkStrokeWidthMode Mode { get; private set; } = InkStrokeWidthMode.Fixed;
         public float BaseDiameter => _baseDiameter;
         public float CurrentDiameter => _currentDiameter;
+
+        /// <summary>
+        /// 抬笔终态收锋已执行：笔画的 PressureFactor 已是最终形态（含收锋或停笔回弹），
+        /// 湿墨尾部视觉不得再叠加收锋，避免提交前最后一帧出现双重收锋闪动。
+        /// </summary>
+        public bool TerminalTaperApplied { get; private set; }
 
         /// <summary>WPF / GPU 干墨迹着色器统一压感宽度公式：0.25 + 1.5 * clamp(p, 0, 1)。</summary>
         internal static float PressureFactorToScale(float pressureFactor)
@@ -166,6 +179,7 @@ namespace Ink_Canvas.Helpers
             _lastRawTime = timeSeconds;
             _lastModeledPoint = point;
             _lastModeledTime = timeSeconds;
+            _lastMovementStopwatchTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             _pointTimes.Clear();
             _pointTimes.Add(timeSeconds);
 
@@ -202,6 +216,7 @@ namespace Ink_Canvas.Helpers
             {
                 double dist = Hypot(rawPoint.X - _lastRawPoint.X, rawPoint.Y - _lastRawPoint.Y);
                 _lastInputSpeed = (float)(dist / dt);
+                _lastMovementStopwatchTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             }
 
             _lastRawPoint = rawPoint;
@@ -275,17 +290,30 @@ namespace Ink_Canvas.Helpers
             _lastModeledPoint = point;
             _lastModeledTime = timeSeconds;
             _pointTimes.Add(timeSeconds);
+            _lastMovementStopwatchTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             return outPressure;
         }
 
-        internal void ApplyTerminalTipTaper(Stroke stroke)
+        /// <summary>
+        /// 抬笔收锋（Inkeys Draw3 ApplyLiveTipTaper 终态语义）：
+        /// 快速抬笔保留细尾（弧长驱动、深度随尾长自适应），抬笔前已停笔则末段回弹为圆头；
+        /// 硬件压感笔迹按半强度叠加。不改变点数与坐标，只重写 PressureFactor。
+        /// </summary>
+        /// <param name="stroke">待收锋的笔画。</param>
+        /// <param name="upTimeSeconds">
+        /// 抬笔时刻（与建模点同一时间基准）；缺省时用内部最近一次移动输入的墙钟年龄近似。
+        /// </param>
+        internal void ApplyTerminalTipTaper(Stroke stroke, double upTimeSeconds = double.NaN)
         {
-            if (Mode != InkStrokeWidthMode.SimulatedPressure || stroke?.StylusPoints == null)
+            if (Mode == InkStrokeWidthMode.Fixed || stroke?.StylusPoints == null)
                 return;
 
             var pts = stroke.StylusPoints;
             int count = pts.Count;
             if (count < 2) return;
+
+            // 无论后续是否重写点集（收锋或停笔回弹），调用后模型即视为最终形态。
+            TerminalTaperApplied = true;
 
             var radii = new float[count];
             var xs = new double[count];
@@ -303,7 +331,25 @@ namespace Ink_Canvas.Helpers
                     : (i > 0 ? times[i - 1] + 0.004 : 0.0);
             }
 
-            ApplyLiveTipTaper(radii, times, TerminalTipTaperDurationSeconds);
+            // 抬笔年龄：优先用调用方给的抬笔时刻；否则用最近一次移动输入至今的墙钟间隔。
+            // 年龄超过收锋窗口说明抬笔前已经停笔，按 Inkeys「settled lift restores every
+            // local width」语义完全回弹，不做收锋也不再重写点集。
+            double lastPointTime = times[count - 1];
+            double age;
+            if (double.IsFinite(upTimeSeconds))
+            {
+                age = Math.Max(0.0, upTimeSeconds - lastPointTime);
+            }
+            else
+            {
+                age = Math.Max(0.0,
+                    (System.Diagnostics.Stopwatch.GetTimestamp() - _lastMovementStopwatchTicks)
+                    / (double)System.Diagnostics.Stopwatch.Frequency);
+            }
+            if (age >= TerminalTipTaperDurationSeconds)
+                return;
+
+            ApplyArcLengthTipTaper(radii, xs, ys, times, Mode, age, TerminalTipTaperDurationSeconds);
             EnforceCapsuleTangency(radii, xs, ys);
 
             var updated = new StylusPointCollection(count);
@@ -402,6 +448,9 @@ namespace Ink_Canvas.Helpers
             }
 
             stroke.StylusPoints = updated;
+
+            // 离线硬件平滑路径保持既有契约：保留原始硬件压感分布（含尾端最大值），
+            // 不叠加收锋。硬件压感的 Inkeys 半强度收锋只在实时路径的终态收锋中生效。
             if (stroke.DrawingAttributes != null)
                 stroke.DrawingAttributes.IgnorePressure = false;
         }
@@ -451,28 +500,71 @@ namespace Ink_Canvas.Helpers
             }
         }
 
-        internal static void ApplyLiveTipTaper(float[] radii, double[] times, double liveTipDurationSeconds)
+        /// <summary>
+        /// Inkeys Draw3 ApplyLiveTipTaper 的弧长移植（实时与抬笔终态共用同一算法）：
+        /// 以时间窗口 [endTime - liveTipDurationSeconds, endTime] 选出收锋段，按段内弧长
+        /// progress 做 SmoothStep 插值；收锋深度随「尾段弧长 / 4×参考半径」自适应
+        /// （尾长越长收得越深，最长收至 1 - <see cref="MaxTipTaperDepth"/> = 0.3）；
+        /// <see cref="InkStrokeWidthMode.HardwarePressure"/> 按 <see cref="HardwareTaperStrength"/> 半强度叠加。
+        /// </summary>
+        /// <param name="radii">半径数组，会被就地缩放。</param>
+        /// <param name="xs">X 坐标数组。</param>
+        /// <param name="ys">Y 坐标数组。</param>
+        /// <param name="times">各点时间戳数组（仅用于选窗口，单调即可）。</param>
+        /// <param name="widthMode">当前笔宽模式（决定硬件半强度）。</param>
+        /// <param name="ageSeconds">
+        /// 距最近一次移动输入的年龄：0 表示正在书写/快速抬笔（完整收锋段）；
+        /// 达到 liveTipDurationSeconds 时收锋段长度归零（停笔回弹为圆头）。
+        /// </param>
+        /// <param name="liveTipDurationSeconds">收锋时间窗口长度（Inkeys live_tail_duration_seconds = 0.055）。</param>
+        /// <returns>收锋窗口内第一个点的索引；无收锋时返回点数。</returns>
+        internal static int ApplyArcLengthTipTaper(
+            float[] radii,
+            double[] xs,
+            double[] ys,
+            double[] times,
+            InkStrokeWidthMode widthMode,
+            double ageSeconds,
+            double liveTipDurationSeconds = TerminalTipTaperDurationSeconds)
         {
             int count = radii.Length;
-            if (count < 2 || liveTipDurationSeconds <= 0.0) return;
+            if (count < 2 || liveTipDurationSeconds <= 0.0) return count;
 
             double endTime = times[count - 1];
             double tipStartTime = endTime - liveTipDurationSeconds;
             int firstTipIndex = count - 1;
             while (firstTipIndex > 0 && times[firstTipIndex - 1] >= tipStartTime)
-                firstTipIndex--;
+                firstTipIndex--; // 沿用 Inkeys 的窗口起点，窗口内至少保留最后一个点。
 
-            double actualTipSpan = Math.Max(0.0, endTime - times[firstTipIndex]);
-            float spanRatio = SmoothStep01((float)(actualTipSpan / liveTipDurationSeconds));
-            float newestScale = Lerp(1.0f, TerminalTipMinScale, spanRatio);
-
-            for (int i = firstTipIndex; i < count; i++)
+            double sourceLength = 0.0;
+            float referenceRadius = radii[firstTipIndex];
+            for (int index = firstTipIndex + 1; index < count; index++)
             {
-                float ageRatio = actualTipSpan > 0.000001
-                    ? (float)((endTime - times[i]) / actualTipSpan)
-                    : 0.0f;
-                radii[i] *= Lerp(newestScale, 1.0f, SmoothStep01(ageRatio));
+                sourceLength += Hypot(xs[index] - xs[index - 1], ys[index] - ys[index - 1]);
+                if (radii[index] > referenceRadius) referenceRadius = radii[index];
             }
+            if (sourceLength <= 0.0 || referenceRadius <= 0.0) return count;
+
+            double effectiveLength = sourceLength * (1.0 - SmoothStep01(
+                (float)(ageSeconds / liveTipDurationSeconds)));
+            if (effectiveLength <= 0.0) return firstTipIndex; // 停笔年龄超窗：整段回弹，不做收锋。
+
+            float tipScale = 1.0f - MaxTipTaperDepth * SmoothStep01(
+                (float)(effectiveLength / (4.0 * referenceRadius)));
+            double taperStart = sourceLength - effectiveLength;
+            double arcLength = 0.0;
+            for (int index = firstTipIndex + 1; index < count; index++)
+            {
+                double distance = Hypot(xs[index] - xs[index - 1], ys[index] - ys[index - 1]);
+                double nextArcLength = arcLength + distance;
+                float progress = (float)((nextArcLength - taperStart) / effectiveLength);
+                float scale = Lerp(1.0f, tipScale, SmoothStep01(progress));
+                if (widthMode == InkStrokeWidthMode.HardwarePressure)
+                    scale = 1.0f - HardwareTaperStrength * (1.0f - scale);
+                radii[index] *= scale;
+                arcLength = nextArcLength;
+            }
+            return firstTipIndex;
         }
 
         private static double Hypot(double dx, double dy) => Math.Sqrt(dx * dx + dy * dy);

@@ -5300,6 +5300,82 @@ namespace InkCanvas.Calibration.Tests
                     $"Inkeys capsule tangency violated at segment {i}: |dr|={Math.Abs(r1 - r0):F3}, dist={dist:F3}");
             }
 
+            // Inkeys ApplyLiveTipTaper 弧长收锋移植：快速抬笔深度自适应 + 停笔回弹 + 硬件半强度
+            {
+                const int tipPoints = 12;
+                double[] xs = Enumerable.Range(0, tipPoints).Select(i => i * 10.0).ToArray();
+                double[] ys = new double[tipPoints];
+                double[] times = Enumerable.Range(0, tipPoints).Select(i => i * 0.008).ToArray();
+
+                // a) 快速抬笔（age=0）：尾段弧长 60px >> 4×半径 8px，最末点收至 1 - 0.7 = 0.3 倍。
+                var fastRadii = Enumerable.Repeat(2.0f, tipPoints).ToArray();
+                int firstTip = InkeysStrokeWidthEstimator.ApplyArcLengthTipTaper(
+                    fastRadii, xs, ys, times, InkStrokeWidthMode.SimulatedPressure, ageSeconds: 0.0);
+                Check(firstTip > 0 && firstTip < tipPoints - 1,
+                    $"Inkeys arc taper must select a tail window (firstTip={firstTip})");
+                Check(Math.Abs(fastRadii[firstTip] - 2.0f) < 0.0001f,
+                    "Inkeys arc taper must keep the window start radius untouched");
+                Check(Math.Abs(fastRadii[tipPoints - 1] - 0.6f) < 0.002f,
+                    $"Inkeys arc taper long fast tail must reach 0.3x radius, got {fastRadii[tipPoints - 1]:F3}");
+                bool monotonicDown = true;
+                for (int i = firstTip + 1; i < tipPoints; i++)
+                    if (fastRadii[i] > fastRadii[i - 1] + 1e-5f) monotonicDown = false;
+                Check(monotonicDown, "Inkeys arc taper must thin monotonically toward the tip");
+
+                // b) 短尾浅收锋：尾段弧长 3.5px < 4×半径 8px，深度明显小于 0.3 倍下限。
+                double[] shortXs = Enumerable.Range(0, tipPoints).Select(i => i * 0.5).ToArray();
+                var shortRadii = Enumerable.Repeat(2.0f, tipPoints).ToArray();
+                InkeysStrokeWidthEstimator.ApplyArcLengthTipTaper(
+                    shortRadii, shortXs, ys, times, InkStrokeWidthMode.SimulatedPressure, ageSeconds: 0.0);
+                Check(shortRadii[tipPoints - 1] > 1.0f,
+                    $"Inkeys arc taper must shallow out on short tails, got {shortRadii[tipPoints - 1]:F3}");
+
+                // c) 停笔回弹：age 达到 55ms 窗口后整段恢复原半径。
+                var restoredRadii = Enumerable.Repeat(2.0f, tipPoints).ToArray();
+                InkeysStrokeWidthEstimator.ApplyArcLengthTipTaper(
+                    restoredRadii, xs, ys, times, InkStrokeWidthMode.SimulatedPressure,
+                    ageSeconds: InkeysStrokeWidthEstimator.TerminalTipTaperDurationSeconds);
+                Check(restoredRadii.All(r => Math.Abs(r - 2.0f) < 0.0001f),
+                    "Inkeys arc taper must fully restore radii once the rest age exceeds the window");
+
+                // d) 硬件压感半强度：最末点 = 1 - 0.5 * (1 - 0.3) = 0.65 倍。
+                var hwRadii = Enumerable.Repeat(2.0f, tipPoints).ToArray();
+                InkeysStrokeWidthEstimator.ApplyArcLengthTipTaper(
+                    hwRadii, xs, ys, times, InkStrokeWidthMode.HardwarePressure, ageSeconds: 0.0);
+                Check(Math.Abs(hwRadii[tipPoints - 1] - 1.3f) < 0.004f,
+                    $"Inkeys hardware taper must apply half strength (0.65x), got {hwRadii[tipPoints - 1]:F3}");
+
+                // e) 抬笔停笔回弹：upTimeSeconds 距最后建模点超过窗口时不改写点集。
+                var restStroke = new Stroke(new StylusPointCollection(
+                    Enumerable.Range(0, 20).Select(i => new StylusPoint(10 + i * 6.0, 20, 0.5f))))
+                {
+                    DrawingAttributes = new DrawingAttributes { Width = 8, Height = 8, IgnorePressure = false }
+                };
+                var restEstimator = new InkeysStrokeWidthEstimator();
+                restEstimator.Begin(new Point(10, 20), 8f, 0.0, InkStrokeWidthMode.SimulatedPressure, 0.5f);
+                for (int i = 1; i < 20; i++)
+                    restEstimator.AppendModeledPoint(new Point(10 + i * 6.0, 20), 0.5f, i * 0.01);
+                double[] restBefore = restStroke.StylusPoints.Select(p => (double)p.PressureFactor).ToArray();
+                restEstimator.ApplyTerminalTipTaper(restStroke, upTimeSeconds: 19 * 0.01 + 0.10);
+                Check(restStroke.StylusPoints.Select(p => (double)p.PressureFactor)
+                          .Zip(restBefore, (a, b) => Math.Abs(a - b) < 1e-6).All(same => same),
+                    "Rested lift must restore every local width (no terminal taper rewrite)");
+
+                // f) 快速抬笔终态：upTimeSeconds = 最后建模点时刻时执行收锋，尾端显著变细。
+                restEstimator.ApplyTerminalTipTaper(restStroke, upTimeSeconds: 19 * 0.01);
+                Check(restStroke.StylusPoints[19].PressureFactor
+                      < restStroke.StylusPoints[10].PressureFactor,
+                    "Fast lift must taper the terminal tail");
+                for (int i = 1; i < restStroke.StylusPoints.Count; i++)
+                {
+                    double dist = (restStroke.StylusPoints[i].ToPoint() - restStroke.StylusPoints[i - 1].ToPoint()).Length;
+                    double r0 = 4.0 * InkeysStrokeWidthEstimator.PressureFactorToScale(restStroke.StylusPoints[i - 1].PressureFactor);
+                    double r1 = 4.0 * InkeysStrokeWidthEstimator.PressureFactorToScale(restStroke.StylusPoints[i].PressureFactor);
+                    Check(Math.Abs(r1 - r0) <= dist * 0.96 + 0.05,
+                        $"Inkeys terminal taper tangency violated at segment {i}");
+                }
+            }
+
             // One-shot migration from legacy settings
             var previous = SettingsManager.Settings;
             try

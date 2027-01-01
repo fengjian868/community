@@ -1144,6 +1144,10 @@ namespace Ink_Canvas
                     allowTouchHardwareUpgrade: sourceKind == StrokeInputSourceKind.Touch);
                 if (strokeVisual.Stroke?.DrawingAttributes != null)
                     strokeVisual.Stroke.DrawingAttributes.IgnorePressure = widthMode == InkStrokeWidthMode.Fixed;
+                // 湿墨尾部实时收锋（Inkeys L0）：固定笔宽不给估算器，其余模式注入。
+                strokeVisual.LiveTaperEstimator = widthMode == InkStrokeWidthMode.Fixed
+                    ? null
+                    : state.WidthEstimator;
             }
             else
             {

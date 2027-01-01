@@ -376,6 +376,10 @@ namespace Ink_Canvas
                     point, (float)Math.Max(0.35, da.Width), startTime, widthMode, 0.5f);
                 _rawWidthEstimators[strokeId] = widthEstimator;
                 _rawEstimatorLastTimes[strokeId] = startTime;
+                // 湿墨尾部实时收锋（Inkeys L0）：固定笔宽不给估算器，其余模式注入。
+                strokeVisual.LiveTaperEstimator = widthMode == InkStrokeWidthMode.Fixed
+                    ? null
+                    : widthEstimator;
 
                 AppendDirectTouchPoint(strokeVisual, strokeId, point, startPressure);
                 if (strokeVisual.Stroke?.DrawingAttributes != null)

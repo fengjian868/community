@@ -240,7 +240,7 @@ Free code signing provided by SignPath.io, certificate by SignPath Foundation.
 
 - **着色器（HLSL）**：`Ink Canvas/Ink/Gpu/Shaders/GpuInkCommon.hlsli`、`GpuInkVertexShader.hlsl`、`GpuInkPixelShader.hlsl` 改编自 Inkeys 的 `Inkeys/Drawing/Draw3/Assets/ink.hlsli`、`inkVertexShader.hlsl`、`inkPixelShader.hlsl`。
 - **渲染管线（C# / Vortice.Direct3D11）**：`Ink Canvas/Ink/Gpu/GpuInkD3D11Engine.cs` 移植并改编自 Inkeys 的 `Draw3.Renderer.cpp` 与 `Draw3.RendererPrimitives.cpp`。
-- **统一笔锋与分设备笔宽估算**：`Ink Canvas/Helpers/InkeysStrokeWidthEstimator.cs` 移植并改编自 Inkeys 的 `Draw3.StrokeGeometry.cpp` 与 `Draw3.InkPrediction.cpp`（原始速度 SmoothStep 映射、60 ms 指数低通、时间/空间双重半径限速、末段收锋及胶囊公切线投影，按设备分别配置硬件压感/模拟笔锋/固定粗细）。
+- **统一笔锋与分设备笔宽估算**：`Ink Canvas/Helpers/InkeysStrokeWidthEstimator.cs` 移植并改编自 Inkeys 的 `Draw3.StrokeGeometry.cpp` 与 `Draw3.InkPrediction.cpp`（原始速度 SmoothStep 映射、60 ms 指数低通、时间/空间双重半径限速、弧长驱动的末段收锋（深度随尾长自适应、硬件压感半强度、抬笔前停笔回弹圆头）及胶囊公切线投影，按设备分别配置硬件压感/模拟笔锋/固定粗细）。湿墨尾部实时收锋（Inkeys L0 同构）由 `MultiTouchInput.cs` 的 `StrokeVisual` 配合渲染：55 ms 收锋窗口内的点每帧重建到独立尾部视觉，停笔随年龄回弹，抬笔终态由估算器一次性写入模型。
 - **主要复用技术**：不等宽胶囊有向距离场（`sdUnevenCapsule_Vertical` / `GetInkDist_Convex`）与细线抗锯齿（`GetInkLocalRadius`）、轴对齐矩形笔尖扫掠距离场（`GetFixedNibSweepDist` / `GetEraserRectSweepPlane`）、逐笔覆盖率并集（`MAX` 混合至 `R8_UNORM` 离屏目标后按预乘 Alpha 合成至 L2 `BGRA8` 表面，避免半透明荧光笔接头重复叠加），以及动态 `StructuredBuffer` 环形上传。
 
 ### ClassIsland
