@@ -125,6 +125,8 @@ namespace InkCanvas.Calibration.Tests
                     InkeysBrushTipAndDeviceWidthModes,
                     StylusScrollPanningRules,
                     LegacyCursorAndOriginalIconMigrations,
+                    LegacyConfigWithoutOobeFlagIsTreatedAsConfigured,
+                    InstallRootLegacyDataRescueRunsOnlyWhenDataSettingsMissing,
                     MultiTouchPalmEraseAndWriteRaw,
                     RawPenGestureMenuSelectsMultiTouchWritingOrTwoFingerGesture,
                     DesktopGestureDefersStrokeMutationUntilRelease,
@@ -5539,6 +5541,80 @@ namespace InkCanvas.Calibration.Tests
             finally
             {
                 SettingsManager.Settings = previous;
+            }
+        }
+
+        private static void LegacyConfigWithoutOobeFlagIsTreatedAsConfigured()
+        {
+            var legacyNoStartup = Newtonsoft.Json.Linq.JObject.Parse("{\"canvas\":{\"inkStyle\":3}}");
+            Check(SettingsManager.MigrateLegacyOobeFlag(legacyNoStartup),
+                "Config without startup section should trigger OOBE flag migration");
+            Check(legacyNoStartup["startup"]?["hasShownOobe"]?.Value<bool>() == true,
+                "OOBE flag should default to true for legacy configs");
+
+            var legacyStartup = Newtonsoft.Json.Linq.JObject.Parse(
+                "{\"startup\":{\"runAtStartup\":false},\"canvas\":{}}");
+            Check(SettingsManager.MigrateLegacyOobeFlag(legacyStartup),
+                "Config without hasShownOobe key should trigger OOBE flag migration");
+            Check(legacyStartup["startup"]?["hasShownOobe"]?.Value<bool>() == true,
+                "OOBE flag should be added into existing startup section");
+            Check(legacyStartup["startup"]?["runAtStartup"]?.Value<bool>() == false,
+                "Existing startup fields must be preserved");
+
+            var modern = Newtonsoft.Json.Linq.JObject.Parse("{\"startup\":{\"hasShownOobe\":false}}");
+            Check(!SettingsManager.MigrateLegacyOobeFlag(modern),
+                "Explicit hasShownOobe=false must not be migrated");
+            Check(modern["startup"]?["hasShownOobe"]?.Value<bool>() == false,
+                "Explicit hasShownOobe=false must stay untouched");
+        }
+
+        private static void InstallRootLegacyDataRescueRunsOnlyWhenDataSettingsMissing()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "icc-rescue-" + Guid.NewGuid().ToString("N"));
+            string installRoot = Path.Combine(root, "install");
+            string dataRoot = Path.Combine(root, "data");
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(installRoot, "Configs"));
+                Directory.CreateDirectory(Path.Combine(installRoot, "Saves"));
+                Directory.CreateDirectory(Path.Combine(dataRoot, "Update"));
+                File.WriteAllText(
+                    Path.Combine(installRoot, "Configs", "Settings.json"),
+                    "{\"startup\":{\"hasShownOobe\":true}}");
+                File.WriteAllText(Path.Combine(installRoot, "Names.txt"), "张三");
+
+                Check(DataLayoutMigrator.EnsureLegacyInstallRootDataRescued(installRoot, dataRoot),
+                    "Rescue should run when data root has no Settings.json");
+                string rescuedSettingsPath = Path.Combine(dataRoot, "Configs", "Settings.json");
+                Check(File.Exists(rescuedSettingsPath), "Legacy settings must be moved into data root");
+                Check(File.ReadAllText(rescuedSettingsPath).Contains("hasShownOobe"),
+                    "Rescued settings content must be preserved");
+                Check(File.Exists(Path.Combine(dataRoot, "Names.txt")), "Legacy persistent files must be rescued");
+                Check(File.Exists(Path.Combine(dataRoot, "Saves")), "Legacy Saves directory must be rescued");
+                Check(!File.Exists(Path.Combine(installRoot, "Configs", "Settings.json")),
+                    "Rescued file must be moved away from install root");
+                Check(Directory.Exists(Path.Combine(dataRoot, "Update")),
+                    "Existing data root content must stay untouched");
+
+                // 数据根已有用户配置时不做任何搬迁
+                Directory.CreateDirectory(Path.Combine(installRoot, "Configs"));
+                File.WriteAllText(
+                    Path.Combine(installRoot, "Configs", "Settings.json"),
+                    "{\"marker\":\"legacy\"}");
+                Check(!DataLayoutMigrator.EnsureLegacyInstallRootDataRescued(installRoot, dataRoot),
+                    "Rescue must not run when data root already has settings");
+                Check(File.ReadAllText(rescuedSettingsPath).Contains("hasShownOobe"),
+                    "Existing data-root settings must not be overwritten");
+                Check(File.Exists(Path.Combine(installRoot, "Configs", "Settings.json")),
+                    "Legacy settings must stay in place when data root already has settings");
+
+                // 扁平布局（安装根 = 数据根）为空操作
+                Check(!DataLayoutMigrator.EnsureLegacyInstallRootDataRescued(dataRoot, dataRoot),
+                    "Flat layout (same roots) must be a no-op");
+            }
+            finally
+            {
+                try { Directory.Delete(root, recursive: true); } catch { }
             }
         }
 
